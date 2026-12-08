@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""
+ipsort — Clasificador de direcciones IP
+Uso: ipsort <IP> [<IP2> ...] [--offline] [--json] [--timeout N]
+"""
+
+import sys
+import ipaddress
+import socket
+import urllib.request
+import urllib.error
+import json
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+IPAddr = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+# ── Rangos conocidos de proveedores cloud / hosting ─────────────────────────
+# Estas listas son orientativas (no exhaustivas): un CDN/cloud grande rota y
+# amplía sus bloques constantemente. Se complementan con la detección por
+# ASN/organización vía GeoIP (ver ASN_HOSTING_KEYWORDS) para cubrir huecos.
+
+CLOUDFLARE_RANGES = [
+    "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "104.16.0.0/13",   "104.24.0.0/14",   "108.162.192.0/18",
+    "131.0.72.0/22",   "141.101.64.0/18", "162.158.0.0/15",
+    "172.64.0.0/13",   "173.245.48.0/20", "188.114.96.0/20",
+    "190.93.240.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+    "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29",
+    "2c0f:f248::/32",
+]
+
+GOOGLE_RANGES = [
+    "8.8.8.0/24", "8.8.4.0/24",
+    "8.34.208.0/20", "8.35.192.0/20",
+    "34.0.0.0/8", "35.186.0.0/16", "35.190.0.0/17",
+    "104.154.0.0/15", "104.196.0.0/14", "107.167.160.0/19",
+    "107.178.192.0/18", "108.59.80.0/20", "108.170.192.0/18",
+    "130.211.0.0/16", "146.148.0.0/17",
+    "2001:4860::/32", "2600:1900::/28",
+]
+
+AMAZON_AWS_RANGES = [
+    "3.0.0.0/8", "13.32.0.0/15", "13.52.0.0/16", "13.56.0.0/16",
+    "15.197.0.0/16", "18.32.0.0/11", "23.20.0.0/14",
+    "34.192.0.0/10", "35.153.0.0/16", "52.0.0.0/6",
+    "54.0.0.0/8", "99.77.0.0/17", "107.20.0.0/14",
+    "174.129.0.0/16", "176.32.96.0/19",
+    "2600:1f00::/24", "2a05:d000::/24",
+]
+
+MICROSOFT_AZURE_RANGES = [
+    "13.64.0.0/11", "13.104.0.0/14", "20.0.0.0/8",
+    "23.96.0.0/13", "40.64.0.0/10", "52.96.0.0/12",
+    "52.112.0.0/14", "52.136.0.0/13", "65.52.0.0/14",
+    "70.37.0.0/17", "104.40.0.0/13", "104.208.0.0/13",
+    "137.116.0.0/15", "138.91.0.0/16", "157.54.0.0/15",
+    "168.61.0.0/16", "191.232.0.0/13",
+    "2603:1000::/24", "2603:1030::/20",
+]
+
+ORACLE_CLOUD_RANGES = [
+    "129.146.0.0/16", "132.145.0.0/16", "134.70.0.0/16",
+    "140.238.0.0/16", "150.136.0.0/16", "152.67.0.0/16",
+    "158.101.0.0/16", "193.122.0.0/16", "193.123.0.0/16",
+]
+
+DIGITALOCEAN_RANGES = [
+    "104.131.0.0/16", "104.236.0.0/16", "138.68.0.0/16",
+    "138.197.0.0/16", "139.59.0.0/16", "143.110.0.0/16",
+    "157.230.0.0/16", "159.65.0.0/16", "159.89.0.0/16",
+    "161.35.0.0/16", "165.227.0.0/16", "167.71.0.0/16",
+    "167.172.0.0/16", "178.62.0.0/16", "188.166.0.0/16",
+    "206.189.0.0/16", "2604:a880::/32",
+]
+
+OVH_RANGES = [
+    "51.68.0.0/16", "51.75.0.0/16", "51.77.0.0/16",
+    "51.83.0.0/16", "51.89.0.0/16", "51.91.0.0/16",
+    "54.36.0.0/16", "137.74.0.0/16", "141.94.0.0/16",
+    "144.217.0.0/16", "145.239.0.0/16", "147.135.0.0/16",
+    "158.69.0.0/16", "167.114.0.0/16", "178.32.0.0/15",
+    "188.165.0.0/16", "213.32.0.0/16", "2001:41d0::/32",
+]
+
+HETZNER_RANGES = [
+    "5.9.0.0/16", "78.46.0.0/15", "88.99.0.0/16",
+    "94.130.0.0/16", "116.202.0.0/16", "136.243.0.0/16",
+    "138.201.0.0/16", "142.132.128.0/17", "144.76.0.0/16",
+    "148.251.0.0/16", "159.69.0.0/16", "162.55.0.0/16",
+    "168.119.0.0/16", "176.9.0.0/16", "178.63.0.0/16",
+    "188.34.128.0/17", "195.201.0.0/16", "2a01:4f8::/32",
+    "2a01:4f9::/32",
+]
+
+LINODE_AKAMAI_RANGES = [
+    "45.33.0.0/16", "45.56.64.0/18", "45.79.0.0/16",
+    "50.116.0.0/16", "66.175.208.0/20", "69.164.192.0/18",
+    "96.126.96.0/19", "139.144.0.0/16", "172.104.0.0/15",
+    "173.255.192.0/18", "192.46.209.0/24", "198.58.96.0/19",
+    "2600:3c00::/32",
+]
+
+VULTR_RANGES = [
+    "45.32.0.0/16", "45.63.0.0/16", "45.76.0.0/16",
+    "63.209.32.0/20", "66.42.32.0/19", "95.179.128.0/18",
+    "104.156.224.0/19", "108.61.0.0/16", "140.82.0.0/15",
+    "149.28.0.0/16", "207.148.0.0/20", "208.167.224.0/19",
+]
+
+ALIBABA_CLOUD_RANGES = [
+    "47.74.0.0/15", "47.88.0.0/14", "47.242.0.0/16",
+    "8.208.0.0/13", "8.208.0.0/14", "161.117.0.0/16",
+]
+
+SCALEWAY_RANGES = [
+    "51.15.0.0/16", "51.158.0.0/15", "62.210.0.0/16",
+    "163.172.0.0/16", "195.154.0.0/16",
+]
+
+CONTABO_RANGES = [
+    "5.161.0.0/16", "62.171.128.0/17", "144.126.128.0/18",
+    "173.212.192.0/18",
+]
+
+KNOWN_RANGES = {
+    "Cloudflare":            CLOUDFLARE_RANGES,
+    "Google / GCP":          GOOGLE_RANGES,
+    "Amazon AWS":            AMAZON_AWS_RANGES,
+    "Microsoft Azure":       MICROSOFT_AZURE_RANGES,
+    "Oracle Cloud":          ORACLE_CLOUD_RANGES,
+    "DigitalOcean":          DIGITALOCEAN_RANGES,
+    "OVH":                   OVH_RANGES,
+    "Hetzner":               HETZNER_RANGES,
+    "Linode / Akamai":       LINODE_AKAMAI_RANGES,
+    "Vultr":                 VULTR_RANGES,
+    "Alibaba Cloud":         ALIBABA_CLOUD_RANGES,
+    "Scaleway":              SCALEWAY_RANGES,
+    "Contabo":               CONTABO_RANGES,
+}
+
+# Pre-parseamos las redes una sola vez (evita re-parsear en cada IP analizada).
+_PARSED_RANGES: dict[str, list] = {}
+for _name, _cidrs in KNOWN_RANGES.items():
+    nets = []
+    for cidr in _cidrs:
+        try:
+            nets.append(ipaddress.ip_network(cidr, strict=False))
+        except ValueError:
+            pass
+    _PARSED_RANGES[_name] = nets
+
+# Palabras clave en el campo "org"/"isp"/"as" de GeoIP que delatan hosting,
+# incluso cuando la IP no cae en ninguno de los rangos estáticos de arriba.
+ASN_HOSTING_KEYWORDS = [
+    "amazon", "aws", "google", "microsoft", "azure", "oracle",
+    "digitalocean", "digital ocean", "ovh", "hetzner", "linode",
+    "akamai", "vultr", "alibaba", "tencent", "scaleway", "contabo",
+    "cloudflare", "fastly", "leaseweb", "choopa", "hostinger",
+    "godaddy", "namecheap", "ionos", "rackspace", "ibm cloud",
+    "softlayer", "upcloud", "bluehost", "dreamhost", "psychz",
+    "datacamp", "m247", "netcup", "server.lu", "colocrossing",
+]
+
+# ── Helpers ─────────────────────────────────────────────────────────────────
+
+def parse_ip(raw: str) -> IPAddr:
+    """Convierte una cadena en objeto IP; lanza ValueError si no es válida."""
+    return ipaddress.ip_address(raw.strip())
+
+
+def classify_private(ip: IPAddr) -> str | None:
+    """Devuelve etiqueta si la IP es privada/reservada/especial."""
+    if isinstance(ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("255.255.255.255"):
+        return "Broadcast limitado"
+    checks = [
+        (ip.is_loopback,    "Loopback (127.x / ::1)"),
+        (ip.is_link_local,  "Link-local (169.254.x.x / fe80::)"),
+        (ip.is_private,     "Privada (RFC 1918 / ULA)"),
+        (ip.is_reserved,    "Reservada (IETF)"),
+        (ip.is_multicast,   "Multicast"),
+        (ip.is_unspecified, "No especificada (0.0.0.0 / ::)"),
+    ]
+    for condition, label in checks:
+        if condition:
+            return label
+    return None
+
+
+def detect_cdn(ip: IPAddr) -> str | None:
+    for name, nets in _PARSED_RANGES.items():
+        for net in nets:
+            if net.version == ip.version and ip in net:
+                return name
+    return None
+
+
+def detect_hosting_by_asn(org_fields: list[str]) -> str | None:
+    """Busca palabras clave de hosting en los campos org/isp/as de GeoIP."""
+    blob = " ".join(f for f in org_fields if f).lower()
+    for kw in ASN_HOSTING_KEYWORDS:
+        if kw in blob:
+            return kw
+    return None
+
+
+def reverse_dns(ip_str: str, timeout: float) -> str:
+    try:
+        socket.setdefaulttimeout(timeout)
+        host = socket.gethostbyaddr(ip_str)[0]
+        return host
+    except Exception:
+        return "—"
+    finally:
+        socket.setdefaulttimeout(None)
+
+
+def fetch_geoip(ip_str: str, timeout: float) -> dict:
+    """Consulta ip-api.com (gratuito, sin clave)."""
+    fields = "status,message,country,regionName,city,isp,org,as,proxy,hosting,mobile"
+    url = f"http://ip-api.com/json/{ip_str}?fields={fields}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "ipsort-script/2.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read())
+    except (urllib.error.URLError, socket.timeout, json.JSONDecodeError, OSError):
+        return {}
+
+
+# ── Salida ───────────────────────────────────────────────────────────────────
+
+RESET  = "\033[0m"
+BOLD   = "\033[1m"
+GREEN  = "\033[92m"
+YELLOW = "\033[93m"
+RED    = "\033[91m"
+CYAN   = "\033[96m"
+BLUE   = "\033[94m"
+GRAY   = "\033[90m"
+
+def c(color, text, use_color):
+    return f"{color}{text}{RESET}" if use_color else str(text)
+
+
+class Printer:
+    def __init__(self, use_color: bool):
+        self.use_color = use_color
+
+    def header(self, text):
+        bar = "─" * 50
+        print(f"\n{c(BOLD + CYAN, bar, self.use_color)}")
+        print(f"  {c(BOLD, text, self.use_color)}")
+        print(c(BOLD + CYAN, bar, self.use_color))
+
+    def row(self, label, value, color=None):
+        label_str = c(GRAY, f"  {label:<24}", self.use_color)
+        val_str = c(color, value, self.use_color) if color else value
+        print(f"{label_str}{val_str}")
+
+    def line(self, text):
+        print(f"  {text}")
+
+
+# ── Análisis principal ───────────────────────────────────────────────────────
+
+def analyze(raw: str, offline: bool, timeout: float, printer: Printer) -> dict:
+    """Analiza una IP y devuelve un dict con el resultado estructurado."""
+    result = {"input": raw, "valid": False}
+
+    try:
+        ip = parse_ip(raw)
+    except ValueError:
+        result["error"] = f"'{raw}' no es una dirección IP válida."
+        return result
+
+    result["valid"] = True
+    result["ip"] = str(ip)
+    result["version"] = ip.version
+
+    private_label = classify_private(ip)
+    result["private_label"] = private_label
+    result["is_public"] = private_label is None
+
+    cdn = detect_cdn(ip)
+    result["range_provider"] = cdn
+
+    result["reverse_dns"] = reverse_dns(str(ip), timeout) if not offline else None
+
+    geo = {}
+    asn_hosting_hit = None
+    if not offline and private_label is None:
+        geo = fetch_geoip(str(ip), timeout)
+        if geo.get("status") == "success":
+            asn_hosting_hit = detect_hosting_by_asn(
+                [geo.get("isp", ""), geo.get("org", ""), geo.get("as", "")]
+            )
+    result["geo"] = geo if geo.get("status") == "success" else None
+    result["asn_hosting_hit"] = asn_hosting_hit
+
+    is_hosting = bool(cdn) or asn_hosting_hit is not None or bool(geo.get("hosting"))
+    is_proxy = bool(geo.get("proxy"))
+    result["is_hosting"] = is_hosting
+    result["is_proxy_or_vpn"] = is_proxy
+
+    if private_label:
+        verdict = "privada"
+    elif is_hosting or is_proxy:
+        verdict = "hosting_o_proxy"
+    else:
+        verdict = "residencial_o_isp"
+    result["verdict"] = verdict
+
+    return result
+
+
+def print_result(result: dict, offline: bool, printer: Printer):
+    if not result.get("valid"):
+        print(c(RED, f"[!] {result['error']}", printer.use_color))
+        return
+
+    printer.header(f"Análisis de {result['ip']}")
+    printer.row("Versión", f"IPv{result['version']}", BLUE)
+
+    private_label = result["private_label"]
+    if private_label:
+        printer.row("Tipo", private_label, YELLOW)
+        printer.row("Visibilidad", "No enrutable / Privada", YELLOW)
+    else:
+        printer.row("Tipo", "Pública", GREEN)
+        printer.row("Visibilidad", "Enrutable en Internet", GREEN)
+
+    cdn = result["range_provider"]
+    if cdn:
+        printer.row("Proveedor (rango IP)", cdn, YELLOW)
+
+    rdns = result["reverse_dns"]
+    if rdns is not None:
+        printer.row("DNS inverso", rdns, GRAY if rdns == "—" else CYAN)
+
+    geo = result["geo"]
+    if offline:
+        printer.row("GeoIP", "Desactivado (modo --offline)", GRAY)
+    elif private_label:
+        printer.row("GeoIP", "No aplica (IP privada)", GRAY)
+    elif geo:
+        printer.row("País", geo.get("country", "—"))
+        printer.row("Región / Ciudad", f"{geo.get('regionName', '—')} / {geo.get('city', '—')}")
+        printer.row("ISP", geo.get("isp", "—"))
+        printer.row("Organización", geo.get("org", "—"))
+        printer.row("ASN", geo.get("as", "—"))
+        if geo.get("mobile"):
+            printer.row("Red móvil", "Sí", CYAN)
+        if result["is_proxy_or_vpn"]:
+            printer.row("Proxy / VPN", "Sí (detectado)", RED)
+        if geo.get("hosting"):
+            printer.row("Hosting / Datacenter (GeoIP)", "Sí", YELLOW)
+        if result["asn_hosting_hit"]:
+            printer.row("Hosting (ASN/org)", f"coincide con '{result['asn_hosting_hit']}'", YELLOW)
+    else:
+        printer.row("GeoIP", "No disponible (sin conexión o límite alcanzado)", GRAY)
+
+    print()
+    flags = []
+    verdict = result["verdict"]
+    if cdn == "Cloudflare":
+        flags.append(c(YELLOW, "⚠  IP de Cloudflare (proxy/CDN) — la IP real del servidor puede diferir", printer.use_color))
+    elif cdn:
+        flags.append(c(YELLOW, f"⚠  IP de infraestructura cloud/hosting: {cdn}", printer.use_color))
+    if result["asn_hosting_hit"] and not cdn:
+        flags.append(c(YELLOW, f"⚠  Organización asociada a hosting ({result['asn_hosting_hit']})", printer.use_color))
+    if result["is_proxy_or_vpn"]:
+        flags.append(c(RED, "⚠  Proxy / VPN detectado por GeoIP", printer.use_color))
+    if verdict == "residencial_o_isp":
+        flags.append(c(GREEN, "✔  IP pública directa, sin indicios de CDN/hosting conocido", printer.use_color))
+    if verdict == "privada":
+        flags.append(c(YELLOW, "ℹ  IP privada — solo accesible en red local", printer.use_color))
+
+    for f in flags:
+        printer.line(f)
+    print()
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="ipsort",
+        description="Clasifica una o varias IPs: privada, pública, CDN/hosting, proxy/VPN, etc.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Ejemplos:
+  ipsort 1.1.1.1
+  ipsort 192.168.1.1 10.0.0.1 8.8.8.8
+  ipsort --offline 104.16.0.1
+  ipsort --json 1.1.1.1 8.8.8.8
+""",
+    )
+    parser.add_argument("ips", nargs="+", metavar="IP", help="Dirección(es) IP a analizar")
+    parser.add_argument("--offline", action="store_true", help="No consultar servicios externos (GeoIP/rDNS)")
+    parser.add_argument("--json", action="store_true", help="Salida en formato JSON (sin color, sin prosa)")
+    parser.add_argument("--no-color", action="store_true", help="Desactiva colores ANSI en la salida de texto")
+    parser.add_argument("--timeout", type=float, default=5.0, help="Timeout en segundos para rDNS/GeoIP (defecto: 5)")
+    args = parser.parse_args()
+
+    use_color = sys.stdout.isatty() and not args.no_color and not args.json
+    printer = Printer(use_color)
+
+    results = []
+    with ThreadPoolExecutor(max_workers=min(8, len(args.ips))) as pool:
+        futures = {
+            pool.submit(analyze, ip, args.offline, args.timeout, printer): idx
+            for idx, ip in enumerate(args.ips)
+        }
+        ordered = [None] * len(args.ips)
+        for fut in as_completed(futures):
+            ordered[futures[fut]] = fut.result()
+        results = ordered
+
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+    else:
+        for result in results:
+            print_result(result, args.offline, printer)
+
+    if any(not r.get("valid") for r in results):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
